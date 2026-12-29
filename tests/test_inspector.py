@@ -91,6 +91,14 @@ class Analytics(unittest.TestCase):
         self.assertEqual(view["prompts"][0]["ref"]["n"],3)
         self.assertEqual(view["basis"][0]["ptr"],"/payload/thread_token_usage")
 
+    def test_inherited_metadata_preserves_subagent(self):
+        agent = {"type":"session_meta","payload":{"source":{"subagent":{"thread_spawn":{}}},"base_instructions":"1234"}}
+        parent = {"type":"session_meta","payload":{"source":"vscode","base_instructions":"1234"}}
+        view = parsed(agent,parent,item("message",role="user",content=[{"text":"inherited task"}]))
+        self.assertTrue(view["agent"])
+        self.assertFalse(view["prompts"])
+        self.assertEqual(view["categories"][0]["size"],1)
+
     def test_heuristic(self):
         self.assertEqual(count("国abcde"),3)
         self.assertIsNone(parsed()["usage"]["total"])

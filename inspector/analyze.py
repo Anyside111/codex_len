@@ -72,6 +72,7 @@ def analyze(rows, mode):
     cli_totals, snapshots, last_only = [], [], []
     requests, by_turn, threads = {}, {}, []
     agent = False
+    seen_meta = False
     def user_item(payload):
         it = payload.get("item") or {}
         return payload.get("type")=="item_completed" and isinstance(it,dict) and it.get("type") in ("UserMessage", "user_message", "userMessage")
@@ -109,6 +110,10 @@ def analyze(rows, mode):
         elif top=="lab.end":
             status = "本地完成"
         elif top=="session_meta":
+            if seen_meta:
+                timeline.append(dict(label="Inherited session_meta", ref=ref, time=str(r.get("timestamp") or ""), turn=turn or 1))
+                continue
+            seen_meta = True
             source = p.get("source")
             agent = isinstance(source,dict) and "subagent" in source
             origin = str(p.get("originator") or (source if isinstance(source, str) else "Codex"))
