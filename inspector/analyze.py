@@ -4,6 +4,8 @@ import math
 import re
 from collections import defaultdict
 
+from .prompt_compare import build as build_comparison
+
 CATEGORIES = {
     "base": "Base instructions", "tools": "Tool schemas", "history": "Conversation history",
     "results": "Tool results", "agents": "AGENTS.md", "skills": "Skills metadata",
@@ -78,6 +80,10 @@ def analyze(rows, mode):
         return payload.get("type")=="item_completed" and isinstance(it,dict) and it.get("type") in ("UserMessage", "user_message", "userMessage")
     has_item = any(user_item(r["payload"]) for r,_ in rows if isinstance(r.get("payload"),dict))
     turn, model, origin, status = 0, "", "", ""
+    explicit_turn = any(r.get("type") == "turn.started" or
+                        (isinstance(r.get("payload"), dict) and r["payload"].get("type") == "task_started")
+                        for r, _ in rows)
+    captured_input = any(r.get("type") == "capture.start" for r, _ in rows)
     tool_kinds = {}
     user_events = any(r.get("type")=="event_msg" and (r.get("payload") or {}).get("type")=="user_message"
                       for r, _ in rows if isinstance(r.get("payload"), dict))
@@ -98,17 +104,17 @@ def analyze(rows, mode):
         typ = p.get("type", "") if p else ""
         item = r.get("item") if isinstance(r.get("item"), dict) else {}
         label = str(typ or item.get("type") or top or "JSON")
-        if top in ("turn.started", "lab.start", "capture.start") or typ=="task_started":
+        if top in ("turn.started", "lab.start") or typ=="task_started" or (top=="capture.start" and not explicit_turn):
             turn += 1
-            status = "进行中"
+            status = "In progress"
         if top in ("lab.start", "capture.start"):
-            piece("prompt", r.get("prompt"), "/prompt", "任务输入")
+            piece("prompt", r.get("prompt"), "/prompt", "Task input")
         elif top=="lab.action":
             label = str(r.get("action", label))
             piece(r.get("category"), r.get("text"), "/text", label)
             calls.append(ref)
         elif top=="lab.end":
-            status = "本地完成"
+            status = "Local replay complete"
         elif top=="session_meta":
             if seen_meta:
                 timeline.append(dict(label="Inherited session_meta", ref=ref, time=str(r.get("timestamp") or ""), turn=turn or 1))
@@ -121,11 +127,11 @@ def analyze(rows, mode):
             base = p.get("base_instructions")
             is_dict = isinstance(base, dict)
             piece("base", base.get("text") if is_dict else base,
-                  "/payload/base_instructions" + ("/text" if is_dict else ""), "基础指令")
+                  "/payload/base_instructions" + ("/text" if is_dict else ""), "Base instructions")
             for k in ("dynamic_tools", "tools"):
                 if p.get(k):
                     piece("tools", json.dumps(p[k], ensure_ascii=False, separators=(",", ":")),
-                          "/payload/"+k, "已记录工具定义")
+                          "/payload/"+k, "Recorded tool schemas")
                     break
         elif top=="turn_context":
             model = str(p.get("model") or model)
@@ -134,34 +140,36 @@ def analyze(rows, mode):
             usage = p.get("usage")
             key = p.get("response_id") or str(ref)
             if isinstance(usage,dict) and type(usage.get("input_tokens")) is int:
-                requests[key] = measure(usage,"/payload/usage","单次请求")
+                requests[key] = measure(usage,"/payload/usage","Single request")
             if isinstance(p.get("turn_token_usage"),dict):
-                by_turn[p.get("turn_id") or turn] = measure(p["turn_token_usage"],"/payload/turn_token_usage","整轮用量")
+                by_turn[p.get("turn_id") or turn] = measure(p["turn_token_usage"],"/payload/turn_token_usage","Turn total")
             if isinstance(p.get("thread_token_usage"),dict) and type(p["thread_token_usage"].get("input_tokens")) is int:
-                threads.append(measure(p["thread_token_usage"],"/payload/thread_token_usage","会话累计"))
+                threads.append(measure(p["thread_token_usage"],"/payload/thread_token_usage","Session total"))
         elif top=="event_msg":
             if user_item(p):
                 label = "UserMessage"
-                piece("prompt",p["item"].get("content"),"/payload/item/content","用户原文")
+                piece("prompt",p["item"].get("content"),"/payload/item/content","Original user input")
             elif typ=="user_message" and not has_item:
-                piece("prompt", p.get("message"), "/payload/message", "用户原文")
+                piece("prompt", p.get("message"), "/payload/message", "Original user input")
             elif typ=="token_count":
                 info = p.get("info") or {}
                 if isinstance(info, dict):
                     total, last = info.get("total_token_usage"), info.get("last_token_usage")
                     if isinstance(total, dict) and total.get("input_tokens") is not None:
-                        m = measure(total, "/payload/info/total_token_usage", "累计快照")
+                        m = measure(total, "/payload/info/total_token_usage", "Cumulative snapshot")
                         duplicate = snapshots and all(snapshots[-1][k]==m[k] for k in SHORT)
                         if not duplicate:
                             snapshots.append(m)
                             if isinstance(last, dict) and last.get("input_tokens") is not None:
-                                measures.append(measure(last, "/payload/info/last_token_usage", "单次请求"))
+                                measures.append(measure(last, "/payload/info/last_token_usage", "Single request"))
                     elif isinstance(last, dict) and last.get("input_tokens") is not None:
-                        last_only.append(measure(last, "/payload/info/last_token_usage", "单次请求"))
+                        last_only.append(measure(last, "/payload/info/last_token_usage", "Single request"))
+            elif typ=="context_compacted":
+                warnings.append("Context was compacted. Visible text includes pre-compaction records.")
             elif typ in ("task_complete","turn_complete"):
-                status = "已完成"
+                status = "Complete"
             elif typ in ("turn_aborted","error"):
-                status = "中断"
+                status = "Interrupted"
         elif top=="response_item":
             if typ=="message":
                 role = p.get("role")
@@ -177,44 +185,47 @@ def analyze(rows, mode):
                     if isinstance(node, dict):
                         ptr += "/text"
                     cat = "history" if role=="assistant" else classify(text,role)
-                    if cat=="prompt" and (user_events or has_item):
+                    if cat=="prompt" and (user_events or has_item or captured_input):
                         continue
                     if cat=="prompt" and agent:
-                        piece("history",text,ptr,"子任务上下文")
+                        piece("history",text,ptr,"Subagent context")
                         continue
                     piece(cat, text, ptr, label)
+            elif typ=="additional_tools" and p.get("tools"):
+                piece("tools", json.dumps(p["tools"], ensure_ascii=False, separators=(",", ":")),
+                      "/payload/tools", "Additional tool schemas")
             elif typ in ("function_call", "custom_tool_call", "local_shell_call", "web_search_call"):
                 calls.append(ref)
                 key = next((k for k in ("arguments","input","action") if k in p), "arguments")
                 args = flatten(p.get(key))
                 tool_kinds[p.get("call_id")] = "SKILL.md" in args
-                piece("history", args, "/payload/"+key, "工具调用")
+                piece("history", args, "/payload/"+key, "Tool call")
             elif typ in ("function_call_output", "custom_tool_call_output", "tool_result"):
                 output = flatten(p.get("output"))
                 skill = tool_kinds.get(p.get("call_id")) and ("name:" in output or "<skill>" in output)
-                piece("skill" if skill else "results", output, "/payload/output", "工具返回")
+                piece("skill" if skill else "results", output, "/payload/output", "Tool result")
         elif top=="item.completed":
             kind = item.get("type")
             if kind=="agent_message":
-                piece("history", item.get("text"), "/item/text", "模型消息")
+                piece("history", item.get("text"), "/item/text", "Model message")
             elif kind in ("command_execution", "mcp_tool_call", "file_change", "web_search"):
                 calls.append(ref)
                 for k in ("command", "arguments", "changes", "query"):
                     if k in item:
                         piece("history", item[k] if k!="changes" else json.dumps(item[k],ensure_ascii=False),
-                              "/item/"+k, "工具调用")
+                              "/item/"+k, "Tool call")
                 for k in ("aggregated_output","result"):
-                    piece("results", item.get(k), "/item/"+k, "工具返回")
+                    piece("results", item.get(k), "/item/"+k, "Tool result")
         elif top=="turn.completed":
             if isinstance(r.get("usage"), dict):
-                m = measure(r["usage"], "/usage", "整轮用量")
+                m = measure(r["usage"], "/usage", "Turn total")
                 cli_totals.append(m)
                 measures.append(m)
-            status = "已完成"
+            status = "Complete"
         elif top in ("turn.failed","error"):
-            status = "失败"
+            status = "Failed"
         elif top=="compacted" or typ=="context_compacted":
-            warnings.append("有上下文压缩。可见文本包含压缩前的内容。")
+            warnings.append("Context was compacted. Visible text includes pre-compaction records.")
         timeline.append(dict(label=label, ref=ref, time=str(r.get("timestamp") or ""), turn=turn or 1))
 
     if requests:
@@ -227,14 +238,14 @@ def analyze(rows, mode):
             measures = snapshots
     elif requests:
         basis = measures
-        warnings.append("缺少累计快照，按日志内可识别请求汇总。")
+        warnings.append("No cumulative snapshot; summed identifiable requests.")
     elif cli_totals:
         basis = cli_totals
     elif last_only:
         # No total, no reliable de-duplication across rate-limit events.
         basis = []
         measures = last_only
-        warnings.append("只有单次用量，无法确认会话累计值。")
+        warnings.append("Only individual usage records are available; session totals cannot be verified.")
     else:
         basis = []
     buckets = defaultdict(list)
@@ -246,4 +257,5 @@ def analyze(rows, mode):
                        parts=buckets[k]) for k, name in CATEGORIES.items() if k in ("tools","base","history","results","agents","skills","prompt") or buckets[k]]
     return dict(mode=mode, origin=origin, agent=agent, turns=list(by_turn.values()), model=model, status=status, usage=summarize(basis),
                 basis=basis, measures=measures, timeline=timeline, prompts=prompts, categories=categories,
+                promptComparison=build_comparison(rows, measures, classify, count),
                 estimate=sum(v["size"] for v in pieces), calls=len(calls), warnings=list(dict.fromkeys(warnings)))

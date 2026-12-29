@@ -8,6 +8,7 @@ import threading
 from urllib.parse import quote
 
 from .analyze import analyze
+from .prompt_compare import evidence_page
 from .lab import ROOT
 
 
@@ -31,13 +32,13 @@ def opened(path):
             try:
                 import zstandard
             except ImportError:
-                raise RuntimeError("压缩日志需要 zstandard，请安装 requirements.txt。") from None
+                raise RuntimeError("Compressed logs require zstandard. Install requirements.txt.") from None
             try:
                 with zstandard.ZstdDecompressor().stream_reader(f, read_across_frames=True) as z:
                     with io.BufferedReader(z) as buf:
                         yield buf
             except zstandard.ZstdError as e:
-                raise RuntimeError("Zstandard 数据暂不可读") from e
+                raise RuntimeError("Zstandard data is temporarily unreadable") from e
 
 
 def signature(path):
@@ -98,7 +99,7 @@ class Log:
     def source(self, n, h):
         raw, ref = self.data[n]
         if ref["h"] != h:
-            raise LookupError("内容已变化")
+            raise LookupError("Content has changed")
         compressed = self.path.suffix==".zst"
         path = self.path
         return dict(path=str(path.relative_to(ROOT)) if path.is_relative_to(ROOT / "examples") else str(path),
@@ -201,7 +202,7 @@ class Catalog:
                 chosen.add(identity)
                 found.append((path, cli, side, name))
             except (OSError, RuntimeError, ValueError) as e:
-                notices.append(str(e) if isinstance(e,RuntimeError) else "部分日志暂不可读")
+                notices.append(str(e) if isinstance(e,RuntimeError) else "Some logs are temporarily unreadable")
         for sid,(p, side, name) in experiments.items():
             if sid not in matched:
                 found.append((p, None, side, name))
@@ -217,8 +218,7 @@ class Catalog:
                 try:
                     logs = [self.load(p) for p in [path, cli, side] if p]
                     main = logs[0]
-                    expanded = bool(cli)
-                    source = "本地回放" if self.demo else ("CLI 事件" if side and not cli or
+                    source = "Local replay" if self.demo else ("CLI events" if side and not cli or
                                 any(r.get("type")=="thread.started" for r,_ in main.rows[:3]) else "Session JSONL")
                     key = digest(str(side).encode()) if side else main.key
                     sig = tuple((log.key,log.sig) for log in logs)
@@ -227,22 +227,29 @@ class Catalog:
                         d = cached[1]
                     else:
                         rows = main.rows
-                        if side and not expanded:
-                            rows = logs[-1].rows[:1]+rows
+                        if side:
+                            has_raw = any(r.get("type") == "event_msg" and isinstance(r.get("payload"), dict) and
+                                          (r["payload"].get("type") == "user_message" or
+                                           (r["payload"].get("type") == "item_completed" and
+                                            isinstance(r["payload"].get("item"), dict) and
+                                            r["payload"]["item"].get("type") in ("UserMessage", "user_message", "userMessage")))
+                                          for r, _ in rows)
+                            if not has_raw:
+                                rows = logs[-1].rows[:1] + rows
                         d = analyze(rows, source)
                         if cli:
-                            alternative = analyze(logs[1].rows, "CLI 事件")
+                            alternative = analyze(logs[1].rows, "CLI events")
                             if not d["basis"] and alternative["basis"]:
                                 for k in ("basis","measures","usage"):
                                     d[k] = alternative[k]
-                                d["warnings"].append("会话暂缺用量，使用关联 CLI 输出。")
+                                d["warnings"].append("Session usage unavailable; using linked CLI output.")
                             d["cliEvents"] = alternative["timeline"]
                         if side:
                             checks = logs[-1].rows
                             if not d["prompts"] and checks:
                                 d["prompts"] = analyze(checks[:1],source)["prompts"]
                             if checks and checks[-1][0].get("type")=="capture.end":
-                                d["status"] = "已验证" if checks[-1][0].get("verified") else "待核查"
+                                d["status"] = "Verified" if checks[-1][0].get("verified") else "Needs review"
                                 d["check"] = checks[-1][1]
                         d.update(id=key, title=name or ("Session · "+key[:7]),
                                  modified=max(log.sig[3] for log in logs)//1000000,
@@ -254,14 +261,45 @@ class Catalog:
                         allowed[log.key] = log
                     summaries.append(d)
                 except (OSError, RuntimeError, ValueError, TypeError, AttributeError, RecursionError):
-                    notices.append("有一份日志结构异常或正在更新，稍后将重试。")
+                    notices.append("A log is malformed or being updated; retrying.")
             self.allowed, self.cache = allowed, cache
             self.logs = {p:log for p,log in self.logs.items() if p in paths}
-            banner = ("本地回放" if self.demo else "CLI 实验" if self.batch else
-                      "项目监听" if self.project else "全部本地会话")
+            banner = ("Local replay" if self.demo else "CLI experiment" if self.batch else
+                      "Project monitor" if self.project else "All local sessions")
             version = digest(repr(([(k,v[0]) for k,v in cache.items()],notices,self.message)).encode())
             return dict(sessions=summaries, version=version, banner=banner, demo=self.demo,
                         message=self.message, notices=list(dict.fromkeys(notices)))
+
+    def context_page(self, session, turn, request, offset):
+        with self.lock:
+            view = next((s for s in self.snapshot()["sessions"] if s["id"] == session), None)
+            if not view or offset < 0:
+                raise LookupError("Invalid session or offset")
+            pc = view["promptComparison"]
+            t = next((t for t in pc["turns"] if t["turn"] == turn), None)
+            if not t:
+                raise LookupError("Turn not found")
+            if request:
+                def key(r):
+                    ref = r["ref"]
+                    return f'{ref["f"]}-{ref["n"]}-{ref["h"]}'
+                req = next((r for r in t["requests"] if key(r) == request), None)
+                if not req:
+                    raise LookupError("Request not found")
+            else:
+                req = None
+            cutoff = req["cutoff"] if req else t["cutoff"]
+            context = [c for c in pc["context"] if c["index"] < cutoff]
+            if offset > len(context):
+                raise LookupError("Invalid context page")
+
+            def lookup(ref):
+                raw, actual = self.allowed[ref["f"]].data[ref["n"]]
+                if actual["h"] != ref["h"]:
+                    raise LookupError("Source changed")
+                return json.loads(raw)
+
+            return evidence_page(context, lookup, offset)
 
     def source(self, f, n, h):
         with self.lock:

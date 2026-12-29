@@ -17,13 +17,13 @@ def state(catalog, reveal):
     if reveal or catalog.demo:
         return snapshot
     return dict(snapshot, sessions=[
-        dict(session, prompts=[dict(p, text="••••  演示保护已开启") for p in session["prompts"]])
+        dict(session, prompts=[dict(p, text="••••  Content hidden for privacy") for p in session["prompts"]])
         for session in snapshot["sessions"]])
 
 
 def export_demo(catalog, destination):
     if not catalog.demo:
-        raise ValueError("只允许导出内置演示")
+        raise ValueError("Only the built-in demo can be exported")
     report = catalog.snapshot()
     entries = {f"{log.key}-{n}":log.source(n,ref["h"]) for log in catalog.allowed.values()
                for n,(_,ref) in log.data.items()}
@@ -73,6 +73,15 @@ def server(catalog, port=8765):
                 if params.get("v")==[result["version"]]:
                     return self.send(200, {"unchanged":True})
                 return self.send(200,result)
+            if u.path=="/api/context":
+                if not catalog.demo and params.get("reveal") != ["1"]:
+                    return self.send(403, {})
+                try:
+                    result = catalog.context_page(params["session"][0], int(params["turn"][0]),
+                                                  params.get("request", [""])[0], int(params.get("offset", ["0"])[0]))
+                    return self.send(200, result)
+                except (LookupError, OSError, RuntimeError, ValueError, TypeError):
+                    return self.send(409, {"error":"The selected context changed or is unavailable."})
             if u.path=="/api/source":
                 if not catalog.demo and params.get("reveal")!=["1"]:
                     return self.send(403,{})
@@ -80,6 +89,6 @@ def server(catalog, port=8765):
                     entry = catalog.source(params["f"][0], int(params["n"][0]), params["h"][0])
                     return self.send(200,entry)
                 except (LookupError, OSError, RuntimeError, ValueError):
-                    return self.send(409,{"error":"原始对象已变化或不在当前监听范围，请重新选择。"})
+                    return self.send(409,{"error":"The source object changed or is outside the monitored scope. Select it again."})
             return self.send(404,{})
     return ThreadingHTTPServer(("127.0.0.1",port),Handler)

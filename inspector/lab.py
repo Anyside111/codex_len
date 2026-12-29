@@ -77,7 +77,7 @@ def find_cli():
     for p in paths:
         if p and os.path.isfile(p) and os.access(p, os.X_OK):
             return str(Path(p).absolute())
-    raise RuntimeError("找不到 Codex CLI。请安装或设置 CODEX_BIN。")
+    raise RuntimeError("Codex CLI not found. Install it or set CODEX_BIN.")
 
 
 def evidence(path, work, i):
@@ -112,15 +112,15 @@ def capture(folder):
     """Preserve codex exec stdout byte for byte. Keep prompts and checks separate."""
     cli = find_cli()
     if subprocess.run([cli, "login", "status"], capture_output=True).returncode:
-        raise RuntimeError("Codex CLI 未登录。请先运行 codex login。")
+        raise RuntimeError("Codex CLI is not signed in. Run codex login first.")
     help_text = subprocess.check_output([cli, "exec", "--help"], text=True)
     flags = [v for v in ["--no-read-memories", "--no-subagents"] if v in help_text]
     folder.mkdir(parents=True, exist_ok=False, mode=0o700)
-    print("实验目录",folder,flush=True)
+    print("Experiment directory",folder,flush=True)
     for i, (name, prompt) in enumerate(STEPS):
         work = folder / name / "project"
         blueprint(work)
-        print("开始", name, flush=True)
+        print("Starting", name, flush=True)
         meta = folder / (name + ".prompt.jsonl")
         with meta.open("w", encoding="utf8") as log:
             write_event(log, "capture.start", name=name, prompt=prompt, cwd=str(work))
@@ -132,7 +132,7 @@ def capture(folder):
         check = proc.returncode == 0 and evidence(stdout,work,i)
         with meta.open("a", encoding="utf8") as log:
             write_event(log, "capture.end", returncode=proc.returncode, verified=check)
-        print(name, "验证通过" if check else "请检查原始事件", flush=True)
+        print(name, "Verified" if check else "Check original events", flush=True)
         if proc.returncode:
-            raise RuntimeError(f"{name} 退出码 {proc.returncode}。详见 {folder / (name + '.stderr')}")
-    print("三份原始 CLI 流已保存至", folder, flush=True)
+            raise RuntimeError(f"{name} exit code {proc.returncode}. See {folder / (name + '.stderr')}")
+    print("Saved three original CLI streams to", folder, flush=True)

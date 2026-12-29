@@ -1,33 +1,56 @@
 # Codex Len
 
-在本机查看 Codex 的用户输入、上下文组成和 token 用量。点击色条、用量或事件可定位到原始 JSONL 文件、行号和字段。
+A local dashboard for Codex session logs, prompt comparison, context composition and token usage. No API key or proxy is required to monitor existing logs.
 
-## macOS 启动
+## Start monitoring on macOS
 
-需要 Python 3.9+。启动脚本自动创建 `.venv`，读取压缩日志时安装 `zstandard`。只有三次真实实验需要登录 Codex CLI。
+Requirements: Python 3.9+ and Codex Desktop or Codex CLI.
 
 ```bash
-cd ~/Documents/github/codex_len
-bash start.command live --project ../Ray_tracer_bull
+git clone https://github.com/Anyside111/codex_len.git
+cd codex_len
+bash start.command
 ```
 
-浏览器自动打开 http://127.0.0.1:8765 。在同一项目发一条 Codex 消息，面板每秒检查一次。按 Ctrl+C 停止。
+If you already cloned the repository, run `git pull` instead of cloning again. The launcher creates `.venv`, installs the compression dependency if needed, and opens [http://127.0.0.1:8765](http://127.0.0.1:8765).
 
-## 常用命令
+1. Keep this terminal running.
+2. Use Codex normally in Desktop or CLI. Send a message in any local project.
+3. Open the dashboard and select the session. New local log entries appear on the one-second refresh cycle.
+4. Press **Ctrl+C** in the terminal to stop the server.
 
-| 目的 | 命令 |
+## Commands
+
+| Command | Purpose |
 |---|---|
-| 离线回放三步 Python 实验 | `bash start.command demo` |
-| 运行三次 Codex 并对比，消耗额度 | `bash start.command experiment` |
-| 查看全部本地会话，默认隐藏输入 | `bash start.command live --all` |
-| 查看之前的实验 | `bash start.command live --batch runs/批次名` |
-| 运行测试 | `.venv/bin/python -m unittest discover -s tests` |
+| `bash start.command` | Monitor all recent local sessions (default) |
+| `bash start.command live --project ../Ray_tracer_bull` | Restrict monitoring to one project |
+| `bash start.command live --port 8766` | Use an alternative port |
+| `bash start.command live --sessions /path/to/sessions` | Watch a custom log directory |
+| `bash start.command demo` | Offline Python replay; no model usage |
+| `bash start.command experiment` | Run three real Codex CLI experiments (consumes usage) |
+| `bash start.command live --batch runs/<batch-name>` | Inspect a previous experiment |
 
-实验依次读取 main.py、执行 test-skill、修改并测试 main.py。每次从同一份副本开始，原始 CLI 输出在 `runs/`。匹配到 thread ID 后优先显示对应的会话日志。
+The experiment requires a signed-in Codex CLI (`codex login status`, then `codex login` if needed). If Codex is not on your PATH, set `CODEX_BIN` to its executable. The three runs read `main.py`, use `test-skill`, and modify and test `main.py` in separate copies. Raw CLI output stays in `runs/`.
 
-## 验证与排错
+## Inspect prompts and tokens
 
-- 没有数据时检查 `~/.codex/sessions` 或 `$CODEX_HOME/sessions`。云端聊天未写入本机时，改用实验模式。
-- CLI 自动查找 PATH 和 Mac 桌面版。检查登录可运行 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex login status`。
-- 端口占用时加 `--port 8766`。如压缩日志不可读，运行 `.venv/bin/python -m pip install -r requirements.txt`。
-- 组成条按可见字符估算。用量表读取日志，缓存已含在输入中。缺失值显示为横线。压缩文件使用解压后行号。演示前请隐藏原文。
+- **Context Inspector:** estimated composition of visible logged text.
+- **Prompt Comparison:** select a turn and request; reveal the original user-input field and the recorded Codex user-role message side by side. Expand logged context records to inspect instructions, tool definitions, environment, prior messages and tool results. Use **Reveal context JSON** for a paged, structured view of the exact logged fields. Each field links to its JSONL object.
+- **Usage records:** select a row to inspect provider-reported usage, then use **Compare prompt for this request** in the source drawer.
+- **Source Inspector:** shows the exact JSON field, full source object, file, line, digest and copyable source link. Plain JSONL also supports opening in VS Code.
+
+A rollout is not a capture of the outbound HTTP request. Prompt Comparison shows actual logged fields and a best-effort pre-response history, not a complete or exact model input. Request boundaries are inferred from log order. Context compaction, unlogged instructions and tools can change the active input. An exact text match does not mean identical structured messages. Token estimates are character-based; measured usage is read directly from logs. Cached input is included in input, and reasoning is included in output.
+
+## Troubleshooting
+
+- No sessions: check `~/.codex/sessions` (or `$CODEX_HOME/sessions`). Desktop/CLI sessions appear only if Codex writes local logs. Cloud-only conversations are not captured.
+- Compressed logs: run `.venv/bin/python -m pip install -r requirements.txt`.
+- Port occupied: add `--port 8766`.
+- Keep original content hidden when screen sharing. The server binds to loopback, reads logs without modifying them, and does not send them anywhere. Do not expose it publicly.
+
+## Tests
+
+```bash
+.venv/bin/python -m unittest discover -s tests -v
+```

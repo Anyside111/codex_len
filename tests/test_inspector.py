@@ -12,6 +12,7 @@ from inspector.lab import ROOT, SKILL, capture, replay
 from inspector.server import server, export_demo
 from inspector.store import Catalog
 from inspector.analyze import analyze, count
+from inspector.prompt_compare import pointer_value, evidence_page
 from main import BoxTests
 
 try:
@@ -90,6 +91,93 @@ class Analytics(unittest.TestCase):
         self.assertEqual(len(view["prompts"]),1)
         self.assertEqual(view["prompts"][0]["ref"]["n"],3)
         self.assertEqual(view["basis"][0]["ptr"],"/payload/thread_token_usage")
+
+    def test_prompt_comparison_desktop_boundaries(self):
+        def rec(response_id, turn_id, u):
+            return dict(type="token_usage_record", payload=dict(response_id=response_id, turn_id=turn_id,
+                        usage=u, turn_token_usage=u, thread_token_usage=u))
+        view = parsed(
+            dict(type="session_meta", payload={"base_instructions":{"text":"private base"}}),
+            evt("task_started"),
+            item("additional_tools", role="developer", tools=[{"name":"private tool"}]),
+            item("message", role="developer", content=[{"text":"private developer"}]),
+            item("message", role="user", content=[{"text":"<environment_context>private env"}]),
+            item("message", role="user", content=[{"type":"input_text","text":"private prompt"}]),
+            evt("item_completed", item={"type":"UserMessage","content":[{"type":"text","text":"private prompt"}]}),
+            item("message",role="assistant",content=[{"text":"private first reply"}]),
+            item("function_call",call_id="1",arguments="{}"),
+            rec("r1","t1",usage()),
+            item("function_call_output",call_id="1",output="private tool output"),
+            evt("token_count",info=None),
+            item("message",role="assistant",content=[{"text":"private second reply"}]),
+            rec("r2","t1",usage(120)),
+            evt("context_compacted"),
+            evt("task_started"),
+            evt("user_message", message="second turn"),
+            item("message",role="user",content=[{"text":"second turn"}]),
+            item("message",role="assistant",content=[{"text":"second turn reply"}]),
+            rec("r3","t2",usage(80)))
+        pc = view["promptComparison"]
+        first, second = pc["turns"]
+        pair = first["pairs"][0]
+        self.assertEqual(pair["status"], "Text matches")
+        self.assertEqual((pair["raw"]["ref"]["n"], pair["model"]["ref"]["n"]), (7,6))
+        self.assertEqual(pair["raw"]["ptr"], "/payload/item/content")
+        self.assertEqual(pair["model"]["ptr"], "/payload")
+        self.assertEqual(first["requests"][0]["usage"]["input"], 100)
+        self.assertEqual(first["requests"][0]["cutoff"], 7)
+        self.assertEqual(first["requests"][1]["cutoff"], 12)
+        labels = [c["label"] for c in pc["context"] if c["index"] < first["requests"][0]["cutoff"]]
+        self.assertEqual(labels, ["Base instructions", "Additional tool schemas", "Developer message",
+                                  "Environment (user-role context)", "Recorded user message"])
+        self.assertEqual(pc["compactions"], [14])
+        self.assertEqual(second["pairs"][0]["status"], "Text matches")
+        self.assertEqual(second["requests"][0]["cutoff"], 18)
+        self.assertNotIn("private", json.dumps(pc))
+        self.assertGreater(view["categories"][1]["size"],0)
+
+    def test_prompt_comparison_unmatched_and_capture(self):
+        view = parsed(evt("task_started"),
+                      item("message",role="user",content=[{"text":"<environment_context>auto"}]),
+                      evt("user_message",message="actual"),
+                      item("message",role="assistant",content=[{"text":"reply"}]),
+                      token(usage(),usage()))
+        pair = view["promptComparison"]["turns"][0]["pairs"][0]
+        self.assertIsNone(pair["model"])
+        self.assertEqual(pair["status"],"Model message not matched")
+        view = parsed(dict(type="capture.start",prompt="captured"),
+                      dict(type="turn.started"),
+                      dict(type="turn.completed",usage=usage()))
+        self.assertEqual(len(view["promptComparison"]["turns"]),1)
+        t = view["promptComparison"]["turns"][0]
+        self.assertEqual(t["pairs"][0]["raw"]["ptr"],"/prompt")
+        self.assertFalse(t["requests"])
+        self.assertIsNone(t["pairs"][0]["model"])
+
+    def test_prompt_comparison_adjacent_candidate(self):
+        view = parsed(evt("task_started"), item("message",role="user",content=[{"text":"wrapped actual"}]),
+                      evt("user_message",message="actual"))
+        pair=view["promptComparison"]["turns"][0]["pairs"][0]
+        self.assertEqual(pair["status"],"Adjacent candidate; text differs")
+        self.assertEqual(pair["model"]["ref"]["n"],2)
+
+    def test_context_page_exact_pointer_and_limits(self):
+        obj={"a/b":{"~key":[{"text":"long long long"},{"text":"short"}]}}
+        self.assertEqual(pointer_value(obj,"/a~1b/~0key/1/text"),"short")
+        fields=[dict(label="field",ref={"n":i},ptr=f"/a~1b/~0key/{i}/text") for i in range(2)]
+        page=evidence_page(fields,lambda ref:obj,byte_limit=10)
+        self.assertIn("value_omitted",page["records"][0])
+        self.assertEqual(page["records"][1]["value"],"short")
+        self.assertIsNone(page["next_offset"])
+        page=evidence_page(fields,lambda ref:obj,limit=1)
+        self.assertEqual(page["next_offset"],1)
+        self.assertEqual(page["records"][0]["value"],"long long long")
+
+    def test_english_dashboard_and_readme(self):
+        import re
+        files = list((ROOT/"inspector").glob("*.py")) + list((ROOT/"inspector/web").glob("*")) + [ROOT/"README.md", ROOT/"start.command"]
+        for p in files:
+            self.assertIsNone(re.search(r"[\u3400-\u9fff\uf900-\ufaff\u3000-\u303f]",p.read_text()),str(p))
 
     def test_inherited_metadata_preserves_subagent(self):
         agent = {"type":"session_meta","payload":{"source":{"subagent":{"thread_spawn":{}}},"base_instructions":"1234"}}
@@ -225,6 +313,30 @@ class Files(unittest.TestCase):
         self.assertEqual(req(url)[0],403)
         self.assertIn(b"private sentinel",req(url+"&reveal=1")[1])
         self.assertEqual(req("/api/source?reveal=1&f=../../secret&n=1&h=x")[0],409)
+        self.file.write_bytes(encoded(self.meta,evt("task_started"),
+            item("message",role="developer",content=[{"text":"private developer sentinel"}]),
+            item("message",role="user",content=[{"text":"private sentinel"}]),
+            evt("user_message",message="private sentinel"),
+            item("message",role="assistant",content=[{"text":"private current response"}]),
+            token(usage(),usage())))
+        obj=json.loads(req("/api/state")[1])
+        session=obj["sessions"][0]
+        selected=session["promptComparison"]["turns"][0]["requests"][0]["ref"]
+        key=f'{selected["f"]}-{selected["n"]}-{selected["h"]}'
+        context_url="/api/context?"+urlencode(dict(session=session["id"],turn=1,request=key))
+        self.assertEqual(req(context_url)[0],403)
+        code,data=req(context_url+"&reveal=1")
+        self.assertEqual(code,200)
+        self.assertIn(b"private developer sentinel",data)
+        self.assertNotIn(b"private current response",data)
+        self.assertNotIn(b"private developer sentinel",req("/api/state")[1])
+        page=json.loads(data)
+        self.assertEqual(page["kind"],"logged_context_evidence")
+        self.assertEqual(page["records"][1]["value"]["content"][0]["text"],"private sentinel")
+        self.assertEqual(page["records"][1]["json_pointer"],"/payload")
+        self.assertEqual(page["records"][1]["source"]["n"],4)
+        self.assertEqual(req(context_url+"&reveal=1&offset=999")[0],409)
+        self.file.write_bytes(encoded(self.meta,evt("user_message",message="private sentinel")))
         with self.file.open("ab") as f:
             f.write(encoded(token(usage(),usage())))
         self.assertEqual(json.loads(req("/api/state?v="+obj["version"])[1])["sessions"][0]["usage"]["input"],100)
@@ -265,7 +377,7 @@ class Files(unittest.TestCase):
         self.assertEqual(seen,["read-only","read-only","workspace-write"])
         views=Catalog(self.logs,batch=self.home/"batch").snapshot()["sessions"]
         self.assertEqual(len(views),3)
-        self.assertTrue(all(v["status"]=="已验证" for v in views))
+        self.assertTrue(all(v["status"]=="Verified" for v in views))
 
 if __name__=="__main__":
     unittest.main()
