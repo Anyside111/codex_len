@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Codex Len · Context Inspector</title>
+<link rel="stylesheet" href="/ui.css">
+</head>
+<body>
+<header><div class="wrap nav"><div class="brand"><div class="mark" aria-hidden="true"><i></i><i></i><i></i></div>Codex Len</div>
+<div class="tools"><span class="pill" id="status" role="status">正在载入</span><button id="pause" hidden>暂停</button><button id="privacy" hidden>显示原文</button></div></div></header>
+<main class="wrap">
+<div class="toolbar"><div><div class="overline" id="scope">SESSION ANALYSIS</div><h1 id="headline">Prompt Inspector</h1></div>
+<div class="tools"><button id="follow" hidden>跟随最新</button><select id="sessions" aria-label="选择会话"></select></div></div>
+<div id="notice" hidden></div>
+<div id="empty" class="panel" hidden><h2>等待本地日志</h2><p>在监听范围内启动 Codex 并发送一条消息。只有写入本地日志的事件才会显示。</p><p>如果桌面聊天没有写入文件，可在项目目录运行 <code>bash start.command experiment</code> 单独采集三次 CLI 运行。</p></div>
+<div id="dashboard" hidden>
+<div class="layout">
+<section class="panel inspector"><div class="row"><h2>Context Inspector</h2><span class="pill soft">可见文本估算</span></div>
+<div id="total" class="hero"></div><div class="minor">Estimated input composition</div>
+<div id="bars"></div>
+<p class="foot" id="method"></p></section>
+<aside>
+<section class="panel"><div class="row"><h2>User prompt</h2><span id="promptSize" class="counter"></span></div>
+<div id="prompts"></div><div id="share" class="minor"></div></section>
+<section class="panel"><div class="row"><h2 id="usageTitle">Token usage</h2><span class="pill" id="usageSource"></span></div>
+<div id="usage"></div><div id="usageNote" class="foot"></div></section>
+</aside></div>
+<section class="panel lower"><div class="row"><h2>运行对比</h2><span class="minor" id="compareHint"></span></div>
+<div class="scroll"><table><thead><tr><th>会话</th><th>用户输入 ≈</th><th>可见文本 ≈</th><th>Input</th><th>Cached</th><th>Output</th><th>对象数</th><th>状态</th></tr></thead><tbody id="comparison"></tbody></table></div></section>
+<section class="panel lower" id="measurePanel"><div class="row"><h2>用量记录</h2><span class="minor">按日志顺序 · 点行查看 JSON</span></div><div class="scroll"><table><thead><tr><th>记录</th><th>Input</th><th>Cached</th><th>Output</th><th>Reasoning</th><th>来源</th></tr></thead><tbody id="measures"></tbody></table></div></section>
+<section class="panel lower"><div class="row"><h2>事件与来源</h2><input type="search" id="filter" placeholder="过滤事件或行号" aria-label="过滤事件或行号"></div>
+<div class="events" id="events"></div></section>
+</div>
+<footer id="footer"></footer>
+</main>
+<dialog id="drawer" aria-label="JSONL 源对象">
+<div class="row"><div><div class="overline">SOURCE INSPECTOR</div><h2>JSONL 源对象</h2></div><button id="close">关闭 ×</button></div>
+<div id="sourceTitle"></div><div id="refs"></div><div id="rawBox" hidden>
+<p class="path" id="file"></p><div class="row" id="sourcerow"><code id="pointer"></code><a id="editor" hidden>VS Code ↗</a></div>
+<div class="tools controls"><button id="format">原始行</button><button id="copy">复制 JSON</button><button id="permalink">复制定位链接</button></div>
+<pre id="raw" tabindex="0"></pre></div>
+<div id="sourcemsg" role="status"></div>
+</dialog>
+<script src="/ui.js" defer></script>
+</body></html>

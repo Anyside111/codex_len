@@ -1,0 +1,274 @@
+"""Bounded, read-only catalog. UI references never contain a user-supplied file path."""
+from contextlib import contextmanager
+import hashlib
+import io
+import json
+from pathlib import Path
+import threading
+from urllib.parse import quote
+
+from .analyze import analyze
+from .lab import ROOT
+
+
+def digest(b):
+    return hashlib.sha256(b).hexdigest()[:20]
+
+
+def safe_path(path, root):
+    try:
+        return path.is_file() and not path.is_symlink() and path.resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError):
+        return False
+
+
+@contextmanager
+def opened(path):
+    with path.open("rb") as f:
+        if path.suffix != ".zst":
+            yield f
+        else:
+            try:
+                import zstandard
+            except ImportError:
+                raise RuntimeError("压缩日志需要 zstandard，请安装 requirements.txt。") from None
+            try:
+                with zstandard.ZstdDecompressor().stream_reader(f, read_across_frames=True) as z:
+                    with io.BufferedReader(z) as buf:
+                        yield buf
+            except zstandard.ZstdError as e:
+                raise RuntimeError("Zstandard 数据暂不可读") from e
+
+
+def signature(path):
+    s = path.stat()
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns
+
+
+class Log:
+    def __init__(self, path):
+        self.path = path
+        # Keep links valid if the CLI compresses a rollout without changing its contents.
+        self.key = digest(str(path).removesuffix(".zst").encode())
+        self.sig = None
+        self.offset = self.lines = self.bad = 0
+        self.data = {}
+        self.rows = []
+        self.pending = False
+        self.tail = b""
+
+    def refresh(self):
+        sig = signature(self.path)
+        if sig == self.sig:
+            return
+        with opened(self.path) as f:
+            append = (self.path.suffix != ".zst" and self.sig and sig[:2]==self.sig[:2]
+                      and sig[2] > self.sig[2] and self.offset > 0)
+            if append:
+                f.seek(self.offset - len(self.tail))
+                append = f.read(len(self.tail)) == self.tail
+            if not append:
+                if self.path.suffix != ".zst":
+                    f.seek(0)
+                self.__init__(self.path)
+            self.pending = False
+            while True:
+                line = f.readline()
+                if not line:
+                    break
+                if not line.endswith(b"\n"):
+                    self.pending = True
+                    break
+                self.lines += 1
+                self.offset += len(line)
+                self.tail = line[-128:]
+                try:
+                    raw = line.rstrip(b"\r\n")
+                    item = json.loads(raw)
+                    if not isinstance(item, dict):
+                        raise ValueError()
+                except (ValueError, UnicodeError, RecursionError):
+                    self.bad += 1
+                    continue
+                ref = dict(f=self.key, n=self.lines, h=digest(raw))
+                self.rows.append((item, ref))
+                self.data[self.lines] = (raw, ref)
+        self.sig = sig
+
+    def source(self, n, h):
+        raw, ref = self.data[n]
+        if ref["h"] != h:
+            raise LookupError("内容已变化")
+        compressed = self.path.suffix==".zst"
+        path = self.path
+        return dict(path=str(path.relative_to(ROOT)) if path.is_relative_to(ROOT / "examples") else str(path),
+                    line=n, raw=raw.decode("utf8"), digest=h, compressed=compressed,
+                    editor=None if compressed or path.is_relative_to(ROOT / "examples")
+                    else "vscode://file" + quote(str(path)) + f":{n}:1")
+
+
+def first_meta(path):
+    with opened(path) as src:
+        for _ in range(6):
+            line = src.readline(8 * 1024 * 1024)
+            if not line:
+                break
+            try:
+                event = json.loads(line)
+                if isinstance(event, dict) and event.get("type")=="session_meta":
+                    p = event.get("payload")
+                    if isinstance(p, dict):
+                        return str(p.get("cwd") or ""), str(p.get("id") or "")
+                if isinstance(event, dict) and event.get("type")=="thread.started":
+                    return "", str(event.get("thread_id") or "")
+            except (ValueError, UnicodeError):
+                continue
+    return "", ""
+
+
+class Catalog:
+    def __init__(self, sessions=None, project=None, batch=None, demo=False, limit=32):
+        self.sessions = Path(sessions).expanduser().resolve() if sessions else None
+        self.project = Path(project).expanduser().resolve() if project else None
+        self.batch = Path(batch).resolve() if batch else None
+        self.demo = demo
+        self.limit = limit
+        self.lock = threading.RLock()
+        self.logs, self.headers, self.cache, self.allowed = {}, {}, {}, {}
+        self.message = ""
+        self.version = ""
+
+    def load(self, p):
+        if p not in self.logs:
+            self.logs[p] = Log(p)
+        log = self.logs[p]
+        log.refresh()
+        return log
+
+    def scan(self):
+        found, notices = [], []
+        if self.demo:
+            return [(p, None, None, p.stem) for p in sorted((ROOT / "examples").glob("*.jsonl"),reverse=True)
+                    if safe_path(p,ROOT / "examples")], notices
+        experiments = {}
+        if self.batch:
+            for p in sorted(self.batch.glob("*.events.jsonl"), reverse=True):
+                if not safe_path(p, self.batch):
+                    continue
+                side = p.with_name(p.name.replace(".events.", ".prompt."))
+                if safe_path(side,self.batch):
+                    with p.open("rb") as src:
+                        try:
+                            x = json.loads(src.readline())
+                            sid = x.get("thread_id")
+                        except (ValueError, AttributeError):
+                            sid = None
+                    experiments[sid or p.stem] = (p, side, p.name.split(".")[0])
+        matched, chosen = set(), set()
+        paths = []
+        if self.sessions and self.sessions.is_dir():
+            for p in self.sessions.rglob("*.jsonl*"):
+                if not p.name.endswith((".jsonl",".jsonl.zst")) or not safe_path(p,self.sessions):
+                    continue
+                try:
+                    paths.append((p.stat().st_mtime_ns, p))
+                except OSError:
+                    pass
+        for _, path in sorted(paths, reverse=True):
+            if len(found) >= self.limit:
+                break
+            if self.batch and not any(path.name.endswith("-"+str(sid)+suffix) for sid in experiments
+                                      for suffix in (".jsonl", ".jsonl.zst")):
+                continue
+            try:
+                sig = signature(path)
+                if path not in self.headers or self.headers[path][0]!=sig:
+                    self.headers[path] = (sig, first_meta(path))
+                cwd, sid = self.headers[path][1]
+                if self.batch:
+                    if not sid or sid not in experiments:
+                        continue
+                    cli, side, name = experiments[sid]
+                    matched.add(sid)
+                else:
+                    if self.project and (not cwd or not Path(cwd).is_absolute() or
+                                         not Path(cwd).resolve().is_relative_to(self.project)):
+                        continue
+                    cli, side, name = None, None, ""
+                identity = sid or str(path).removesuffix(".zst")
+                if identity in chosen:
+                    continue
+                chosen.add(identity)
+                found.append((path, cli, side, name))
+            except (OSError, RuntimeError, ValueError) as e:
+                notices.append(str(e) if isinstance(e,RuntimeError) else "部分日志暂不可读")
+        for sid,(p, side, name) in experiments.items():
+            if sid not in matched:
+                found.append((p, None, side, name))
+        if self.batch:
+            found.sort(key=lambda v:v[-1], reverse=True)
+        return found, list(dict.fromkeys(notices))
+
+    def snapshot(self):
+        with self.lock:
+            selected, notices = self.scan()
+            allowed, cache, summaries, paths = {}, {}, [], set()
+            for path, cli, side, name in selected:
+                try:
+                    logs = [self.load(p) for p in [path, cli, side] if p]
+                    main = logs[0]
+                    expanded = bool(cli)
+                    source = "本地回放" if self.demo else ("CLI 事件" if side and not cli or
+                                any(r.get("type")=="thread.started" for r,_ in main.rows[:3]) else "Session JSONL")
+                    key = digest(str(side).encode()) if side else main.key
+                    sig = tuple((log.key,log.sig) for log in logs)
+                    cached = self.cache.get(key)
+                    if cached and cached[0]==sig:
+                        d = cached[1]
+                    else:
+                        rows = main.rows
+                        if side and not expanded:
+                            rows = logs[-1].rows[:1]+rows
+                        d = analyze(rows, source)
+                        if cli:
+                            alternative = analyze(logs[1].rows, "CLI 事件")
+                            if not d["basis"] and alternative["basis"]:
+                                for k in ("basis","measures","usage"):
+                                    d[k] = alternative[k]
+                                d["warnings"].append("会话暂缺用量，使用关联 CLI 输出。")
+                            d["cliEvents"] = alternative["timeline"]
+                        if side:
+                            checks = logs[-1].rows
+                            if not d["prompts"] and checks:
+                                d["prompts"] = analyze(checks[:1],source)["prompts"]
+                            if checks and checks[-1][0].get("type")=="capture.end":
+                                d["status"] = "已验证" if checks[-1][0].get("verified") else "待核查"
+                                d["check"] = checks[-1][1]
+                        d.update(id=key, title=name or ("Session · "+key[:7]),
+                                 modified=max(log.sig[3] for log in logs)//1000000,
+                                 compressed=main.path.suffix==".zst",
+                                 pending=any(log.pending for log in logs), bad=sum(log.bad for log in logs))
+                    cache[key] = sig, d
+                    for log in logs:
+                        paths.add(log.path)
+                        allowed[log.key] = log
+                    summaries.append(d)
+                except (OSError, RuntimeError, ValueError, TypeError, AttributeError, RecursionError):
+                    notices.append("有一份日志结构异常或正在更新，稍后将重试。")
+            self.allowed, self.cache = allowed, cache
+            self.logs = {p:log for p,log in self.logs.items() if p in paths}
+            banner = ("本地回放" if self.demo else "CLI 实验" if self.batch else
+                      "项目监听" if self.project else "全部本地会话")
+            version = digest(repr(([(k,v[0]) for k,v in cache.items()],notices,self.message)).encode())
+            return dict(sessions=summaries, version=version, banner=banner, demo=self.demo,
+                        message=self.message, notices=list(dict.fromkeys(notices)))
+
+    def source(self, f, n, h):
+        with self.lock:
+            log = self.allowed[f]
+            root = ROOT / "examples" if self.demo else (self.batch if self.batch and
+                    log.path.is_relative_to(self.batch) else self.sessions)
+            if not root or not safe_path(log.path,root) or signature(log.path)!=log.sig:
+                self.snapshot()
+                log = self.allowed[f]
+            return log.source(n,h)
