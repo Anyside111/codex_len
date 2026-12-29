@@ -1,7 +1,9 @@
 # Codex Len
 
 A local dashboard for Codex session logs, prompt comparison, context composition and token usage. No API key or proxy is required to monitor existing logs.
-
+<img width="1261" height="1031" alt="Screenshot 2026-12-28 at 8 59 57 PM" src="https://github.com/user-attachments/assets/eb416e1c-4497-438d-a8c2-cec3e7903984" />
+<img width="1198" height="1050" alt="Screenshot 2026-12-28 at 9 00 18 PM" src="https://github.com/user-attachments/assets/d8612717-dd1f-44a5-ab98-555276f0c578" />
+<img width="1260" height="754" alt="Screenshot 2026-12-28 at 9 00 29 PM" src="https://github.com/user-attachments/assets/3f8355d4-8474-4f7f-bdb2-b27639e2a1b1" />
 ## Start monitoring on macOS
 
 Requirements: Python 3.9+ and Codex Desktop or Codex CLI.
