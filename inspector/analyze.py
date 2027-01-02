@@ -5,6 +5,8 @@ import re
 from collections import defaultdict
 
 from .prompt_compare import build as build_comparison
+from .run_trace import build as build_runs
+from .memory import study
 
 CATEGORIES = {
     "base": "Base instructions", "tools": "Tool schemas", "history": "Conversation history",
@@ -38,6 +40,10 @@ def numbers(data):
         n = data.get(key)
         if name == "cached" and n is None:
             n = data.get("cached_tokens")
+        if name == "cached" and n is None and isinstance(data.get("input_tokens_details"), dict):
+            n = data["input_tokens_details"].get("cached_tokens")
+        if name == "reasoning" and n is None and isinstance(data.get("output_tokens_details"), dict):
+            n = data["output_tokens_details"].get("reasoning_tokens")
         out[name] = n if type(n) is int and n >= 0 else None
     return out
 
@@ -224,7 +230,7 @@ def analyze(rows, mode):
             status = "Complete"
         elif top in ("turn.failed","error"):
             status = "Failed"
-        elif top=="compacted" or typ=="context_compacted":
+        elif top=="compacted" or typ in ("context_compacted", "compaction"):
             warnings.append("Context was compacted. Visible text includes pre-compaction records.")
         timeline.append(dict(label=label, ref=ref, time=str(r.get("timestamp") or ""), turn=turn or 1))
 
@@ -255,7 +261,8 @@ def analyze(rows, mode):
         buckets[v["key"]].append(v)
     categories = [dict(key=k, label=name, size=sum(x["size"] for x in buckets[k]) if buckets[k] else None,
                        parts=buckets[k]) for k, name in CATEGORIES.items() if k in ("tools","base","history","results","agents","skills","prompt") or buckets[k]]
+    comparison = build_comparison(rows, measures, classify, count)
     return dict(mode=mode, origin=origin, agent=agent, turns=list(by_turn.values()), model=model, status=status, usage=summarize(basis),
                 basis=basis, measures=measures, timeline=timeline, prompts=prompts, categories=categories,
-                promptComparison=build_comparison(rows, measures, classify, count),
+                promptComparison=comparison, runs=build_runs(rows, comparison, timeline), memory=study(rows, comparison),
                 estimate=sum(v["size"] for v in pieces), calls=len(calls), warnings=list(dict.fromkeys(warnings)))

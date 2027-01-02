@@ -15,6 +15,7 @@ const button = (text,fn,cls) => {
 };
 const refOf = p => p.ref || p;
 let report, chosen, follow=true, paused=false, reveal=false, busy=false, requested=0;
+let lastMonitorCheck=null, monitorConnected=false, monitorFailed=false;
 let record, activePart, pretty=true, loadedHash=false, pageSize=100;
 const active = () => report.sessions.find(s=>s.id===chosen);
 async function get(path) {
@@ -34,11 +35,47 @@ function tableRow(values,fn,selected=false) {
   row.onclick=e=>{if(!e.target.closest('button')) fn();};
   return row;
 }
+function drawMonitor() {
+  const m=report?.monitor;
+  explorer.monitor(m,monitorFailed);
+  const conn=offline?'Offline replay':paused?'Paused':monitorFailed?'Disconnected':monitorConnected?'Connected':'Connecting';
+  $('monitorConnection').textContent=conn;
+  $('monitorConnection').className='pill '+(conn==='Connected'?'live':conn==='Disconnected'?'monitor-error':'soft');
+  const labels={
+    replay:['Example data','Illustrative agent trace and local Python replays. No live session is being monitored.','soft'],
+    batch:['CLI experiment','Reading captured CLI experiment logs.','soft'],
+    batch_waiting:['Waiting for experiment logs','No experiment session has been loaded yet.','monitor-warn'],
+    directory_unavailable:['Log directory unavailable','The configured sessions directory is missing, inaccessible or not a directory. Verify CODEX_HOME or --sessions.','monitor-error'],
+    no_files:['No local log files','The directory exists, but no supported local JSONL or JSONL.ZST log files were found.','monitor-warn'],
+    no_project_match:['No matching project logs','Local files exist, but no session metadata has a matching project cwd. This chat may run in a different workspace or not write local logs.','monitor-warn'],
+    read_error:['Log read problem','Some logs or directories could not be read. Check permissions, incomplete files or the compression dependency.','monitor-error'],
+    no_readable_sessions:['No readable sessions','Log files exist, but no session could be loaded.','monitor-warn'],
+    reading_logs:['Local logs available','Reading matching local session files. Availability does not establish which chat is currently active.','live']
+  };
+  const info=m?labels[m.state]:null;
+  $('monitorState').textContent=info?.[0]||'Checking';
+  $('monitorState').className='pill '+(info?.[2]||'soft');
+  const date=value=>value==null?'Not available':new Date(value).toLocaleString('en-US');
+  const stale=m?.latestLoadedWrite!=null&&Date.now()-m.latestLoadedWrite>300000&&m.mode!=='demo';
+  $('monitorReason').textContent=monitorFailed?'The browser cannot reach the local service. Displayed counts are from the last successful check.':paused?'Automatic checks are paused. Displayed counts are from the last successful check.':(info?.[1]||'Connecting to the local log service…')+(stale?' The newest loaded log was last written over five minutes ago.':'');
+  $('monitorMetrics').hidden=!m;
+  $('monitorDetails').hidden=!m;
+  if(!m)return;
+  const metrics=[['Candidate log files',m.candidateFiles],['Selected sessions',m.selectedSessions],['Loaded sessions',m.loadedSessions],['Outside project cwd',m.mode==='project'?m.outsideProject:null]];
+  $('monitorMetrics').replaceChildren(...metrics.map(([name,value])=>{
+    const box=el('div',null,'monitor-metric');box.append(el('span',name),el('strong',format(value)));return box;
+  }));
+  const scope=m.mode==='demo'?'Bundled examples':m.mode==='batch'?(m.batchPath||'CLI experiment'):m.mode==='project'?(m.projectPath||'Project directory'):'All local projects';
+  const errorCount=m.unreadableFiles+m.scanErrors+m.loadErrors;
+  const details=[['Monitored scope',scope],['Sessions directory',m.logDirectory?(m.logDirectory+' · '+m.directory):'Not applicable'],['Last successful poll',offline?'Offline export':date(lastMonitorCheck)],['Latest local log write',date(m.latestFileWrite)],['Latest loaded log write',date(m.latestLoadedWrite)],['Files examined',format(m.examinedFiles)+' of '+format(m.candidateFiles)+(m.limitReached?' · selection limit reached':'')],['Unknown or non-absolute cwd',format(m.unknownCwd)],['Read / scan errors',format(errorCount)]];
+  $('monitorDetails').replaceChildren(...details.flatMap(([name,value])=>[el('dt',name),el('dd',value)]));
+  $('monitorNote').textContent=m.mode==='demo'?'Offline or replay evidence only. No live usage data.':m.mode==='batch'?'Experiment scope includes captured CLI events and any linked session logs.':'Local JSONL/JSONL.ZST only. The --project filter compares recorded cwd with the configured path; ChatGPT Project membership or Primary status does not link a cloud conversation or grant filesystem write access.';
+}
 function draw() {
   const list=report.sessions;
   if((follow && !$('drawer').open) || !active()) chosen=list[0]?.id;
   const s=active();
-  $('scope').textContent=report.demo?'BOX.CPP   /   LOCAL REPLAY':report.banner+'   /   '+(s?.origin||s?.mode||'LOCAL');
+  $('scope').textContent=report.demo?(s?.title==='04-agent-run'?'SYNTHETIC EXAMPLE   /   NO MODEL CALLS':'BOX.CPP   /   LOCAL REPLAY'):report.banner+'   /   '+(s?.origin||s?.mode||'LOCAL');
   const old=s&&!report.demo&&Date.now()-s.modified>300000;
   $('notice').textContent=[...report.notices,report.message,...(s?.warnings||[]),
     old?'Historical session; last updated '+new Date(s.modified).toLocaleString('en-US'):'',
@@ -53,11 +90,13 @@ function draw() {
   $('sessions').value=chosen||'';
   $('dashboard').hidden=!s;
   $('empty').hidden=!!s;
-  $('footer').textContent=report.demo?'Local Python replay · No model calls or Codex usage data':
+  explorer.render(s);
+  $('footer').textContent=report.demo?'Example data only · No model calls · Playback uses equal time per step':
     'Local only · Checks logs every second · '+(s?'Last updated '+new Date(s.modified).toLocaleString('en-US')+'  ·  '+(s.model||'Model not recorded'):'Waiting for matching sessions');
   if(!s)return;
   $('total').textContent=s.estimate ? format(s.estimate)+' tokens' : 'No visible text to estimate';
-  $('usageTitle').textContent=report.demo?'Replay activity':'Token usage';
+  const example=report.demo&&s.title==='04-agent-run';
+  $('usageTitle').textContent=report.demo&&!example?'Replay activity':'Token usage';
   $('bars').replaceChildren();
   s.categories.forEach(c=>{
     const bar=button('',()=>openParts(c.label,c.parts),'bar');
@@ -78,11 +117,11 @@ function draw() {
     $('prompts').append(button(prompt.text,()=>openParts('Original user input',s.prompts,s.prompts.length-1),'prompt'));
     $('prompts').append(button('Input #'+s.prompts.length+' · L'+prompt.ref.n+'  ↗',()=>openParts('Original user input',s.prompts,s.prompts.length-1),'monolink'));
   }
-  $('prompts').append(button('Compare prompt and context',()=>{$('promptComparison').scrollIntoView({block:'start'});},'monolink compare-link'));
+  $('prompts').append(button('Compare prompt and context',()=>{explorer.view('compare');$('promptComparison').scrollIntoView({block:'start'});},'monolink compare-link'));
   $('share').textContent=prompt?'Latest input is '+pct(prompt.size,s.estimate)+' of visible text':'No user input recorded in this log.';
   $('usage').replaceChildren();
   const measured=!!s.basis.length;
-  if(report.demo){
+  if(report.demo&&!example){
     $('usageSource').textContent='Local execution';
     $('usageSource').className='pill soft';
     const actions=s.timeline.slice(1,-1);
@@ -98,7 +137,7 @@ function draw() {
     }
     $('usageNote').textContent='This replay ran Python only, without Codex. Input, Cached and Output are unavailable.';
   }else{
-  $('usageSource').textContent=measured?'Log-reported':'No measured usage';
+  $('usageSource').textContent=example?'Synthetic data':measured?'Log-reported':'No measured usage';
   $('usageSource').className=measured?'pill live':'pill';
   for(const [key,label] of [['input','Input'],['cached','Cached input'],['uncached','Uncached input'],['output','Output'],['reasoning','Reasoning'],['total','Input + output']]){
     const tile=button('',()=>openParts(label,s.basis,s.basis.length-1),'metric');
@@ -229,9 +268,10 @@ $('close').onclick=()=>$('drawer').close();
 $('drawer').onclose=()=>{requested++;record=null;$('raw').replaceChildren();$('fieldValue').replaceChildren();$('file').textContent='';setHash('');};
 $('sessions').onchange=e=>select(e.target.value);
 $('follow').onclick=()=>{follow=true;draw();};
-$('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Resume':'Pause';if(paused){$('status').textContent='Paused';$('status').className='pill';}else update(true);};
+$('pause').onclick=()=>{paused=!paused;$('pause').textContent=paused?'Resume':'Pause';drawMonitor();if(paused){$('status').textContent='Paused';$('status').className='pill';}else update(true);};
 $('privacy').onclick=()=>{
   reveal=!reveal;
+  explorer.forget();
   if(!reveal){
     for(const s of report.sessions)for(const p of s.prompts)p.text='••••  Content hidden for privacy';
     if($('drawer').open)$('drawer').close();
@@ -249,11 +289,13 @@ async function update(force=false){
   try {
     const data=offline?embedded.report:await get('/api/state?'+new URLSearchParams({reveal:mode?1:0,v:force?'':report?.version||''}));
     if(reveal!==mode)return;
+    lastMonitorCheck=Date.now();monitorConnected=!offline;monitorFailed=false;
     if(!data.unchanged){report=data;draw();}
-    $('status').textContent=report.demo?'Local replay · No billed usage':paused?'Paused':report.sessions.length?'Monitoring · 1s':'Waiting for logs · 1s';
+    drawMonitor();
+    $('status').textContent=report.demo?'Demo mode':paused?'Paused':'Local polling · 1s';
     $('status').className=report.demo||paused?'pill':'pill live';
     if(!loadedHash){loadedHash=true;resolveHash();}
-  }catch(e){$('status').textContent='Disconnected';$('status').className='pill';console.error(e);}
+  }catch(e){monitorConnected=false;monitorFailed=true;drawMonitor();$('status').textContent='Disconnected';$('status').className='pill';console.error(e);}
   finally{busy=false;}
 }
 // Comparison state contains source references, never prompt content.
@@ -278,6 +320,7 @@ function jumpToComparison(target){
   comparisonTurn=target.turn;comparisonRequest=target.id;
   comparisonKey='';localRevealKey='';
   $('drawer').close();
+  explorer.view('compare');
   draw();
   $('promptComparison').scrollIntoView({block:'start'});
 }
@@ -353,14 +396,31 @@ function drawPromptComparison(s){
     }
   }else $('requestSummary').append(el('p','No individual request usage selected. Turn and session totals are shown below.','minor'));
   const context=pc.context.filter(c=>c.index<cutoff);
-  const compact=pc.compactions.some(i=>i<cutoff);
+  const lastCut=pc.compactions.filter(i=>i<cutoff).at(-1);
+  const compact=lastCut!=null;
+  const recent=context.filter(c=>!compact||c.index>lastCut);
+  const past=context.length-recent.length;
+  $('assemblyNote').textContent=(compact?past+' fields precede the last compaction. Only later evidence is grouped below. ':'')+
+    'Groups follow log order. Select a group to inspect its sources.';
+  const groups=[];
+  for(const c of recent){
+    const label=c.label.includes('tool schemas')||c.label.includes('Tool schemas')?'Tools':
+      c.label.includes('user message')?'User prompt':c.label==='Assistant history'?'Assistant':
+      c.label==='Tool call history'?'Tool call':c.label==='Tool result'?'Result':
+      c.label.startsWith('Environment')?'Environment':c.label.includes('runtime metadata')?'Settings':
+      c.label.includes('AGENTS.md')?'AGENTS.md':c.label.startsWith('Skills')?'Skills':c.label;
+    if(groups.at(-1)?.label!==label)groups.push({label,parts:[]});
+    groups.at(-1).parts.push(c);
+  }
+  $('assemblyFlow').replaceChildren(...groups.map(g=>button(g.label+(g.parts.length>1?' × '+g.parts.length:''),()=>openParts(g.label,g.parts))));
+  if(!groups.length)$('assemblyFlow').append(el('span','No input fields recorded for this interval.','minor'));
   $('contextBoundary').textContent=context.length+' recorded fields · '+(req?.boundary||turn.boundary)+
     (compact?' · Compaction occurred; earlier records may not still be active.':'');
   $('contextToggle').textContent=contextExpanded?'Hide context records':'Show '+context.length+' context records';
   $('contextRecords').hidden=!contextExpanded;
   if(contextExpanded){
     $('contextRows').replaceChildren(...context.slice(0,contextPage).map(c=>tableRow(
-      [c.label,c.ptr,'L'+c.ref.n+' ↗'],()=>openParts(c.label,[c]))));
+      [(compact&&c.index<lastCut?'Before compaction · ':'')+c.label,c.ptr,'L'+c.ref.n+' ↗'],()=>openParts(c.label,[c]))));
     $('contextMore').hidden=context.length<=contextPage;
   }
 }
@@ -419,5 +479,6 @@ $('promptRequest').onchange=e=>{comparisonTurn=compareSelection(active()).turn.t
 $('contextToggle').onclick=()=>{contextExpanded=!contextExpanded;drawPromptComparison(active());};
 $('contextMore').onclick=()=>{contextPage+=50;drawPromptComparison(active());};
 
+explorer.init();
 update(true);
 if(!offline)setInterval(()=>update(),1000);

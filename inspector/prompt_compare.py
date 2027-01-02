@@ -59,7 +59,7 @@ def build(rows, measures, classify, count):
             for key in ("dynamic_tools", "tools"):
                 if p.get(key):
                     add(ref, "/payload/" + key, "Tool schemas", i)
-        elif top == "compacted" or typ == "context_compacted":
+        elif top == "compacted" or typ in ("context_compacted", "compaction"):
             compactions.append(i)
         elif top == "event_msg":
             item = p.get("item") if isinstance(p.get("item"), dict) else {}
@@ -170,7 +170,7 @@ def build(rows, measures, classify, count):
         # Show the turn's initial input evidence at most, rather than treating
         # every record before a usage event as model input.
         cutoff = first if first is not None else min(i, t["cutoff"])
-        t["requests"].append(dict(ref=m["ref"], ptr=m["ptr"], index=i, cutoff=cutoff,
+        t["requests"].append(dict(ref=m["ref"], ptr=m["ptr"], index=i, cutoff=cutoff, inferredOutput=first is not None,
                                   boundary="Inferred from first recorded model output" if first is not None
                                   else "No request boundary recorded; showing initial turn context",
                                   usage={k:m.get(k) for k in ("input", "cached", "output", "reasoning")}))

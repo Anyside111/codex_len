@@ -3,7 +3,9 @@ from contextlib import contextmanager
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import stat
 import threading
 from urllib.parse import quote
 
@@ -138,6 +140,7 @@ class Catalog:
         self.logs, self.headers, self.cache, self.allowed = {}, {}, {}, {}
         self.message = ""
         self.version = ""
+        self.scan_meta = {}
 
     def load(self, p):
         if p not in self.logs:
@@ -148,9 +151,20 @@ class Catalog:
 
     def scan(self):
         found, notices = [], []
+        meta = self.scan_meta = dict(
+            mode="demo" if self.demo else "batch" if self.batch else "project" if self.project else "all",
+            logDirectory=None if self.demo or not self.sessions else str(self.sessions),
+            projectPath=None if not self.project else str(self.project),
+            batchPath=None if not self.batch else str(self.batch),
+            directory="not applicable" if self.demo else "missing", candidateFiles=0,
+            examinedFiles=0, outsideProject=0, unknownCwd=0, unreadableFiles=0,
+            scanErrors=0, duplicateFiles=0, limit=self.limit, limitReached=False,
+            selectedSessions=0, latestFileWrite=None)
         if self.demo:
-            return [(p, None, None, p.stem) for p in sorted((ROOT / "examples").glob("*.jsonl"),reverse=True)
-                    if safe_path(p,ROOT / "examples")], notices
+            found = [(p, None, None, p.stem) for p in sorted((ROOT / "examples").glob("*.jsonl"),reverse=True)
+                     if safe_path(p,ROOT / "examples")]
+            meta.update(candidateFiles=len(found), examinedFiles=len(found), selectedSessions=len(found))
+            return found, notices
         experiments = {}
         if self.batch:
             for p in sorted(self.batch.glob("*.events.jsonl"), reverse=True):
@@ -167,17 +181,34 @@ class Catalog:
                     experiments[sid or p.stem] = (p, side, p.name.split(".")[0])
         matched, chosen = set(), set()
         paths = []
-        if self.sessions and self.sessions.is_dir():
-            for p in self.sessions.rglob("*.jsonl*"):
-                if not p.name.endswith((".jsonl",".jsonl.zst")) or not safe_path(p,self.sessions):
-                    continue
-                try:
-                    paths.append((p.stat().st_mtime_ns, p))
-                except OSError:
-                    pass
+        def scan_error(_):
+            meta["scanErrors"] += 1
+        if self.sessions:
+            try:
+                meta["directory"] = "available" if stat.S_ISDIR(self.sessions.stat().st_mode) else "not a directory"
+            except FileNotFoundError:
+                pass
+            except OSError:
+                meta["directory"] = "unreadable"
+                scan_error(None)
+        if meta["directory"] == "available":
+            for folder, _, files in os.walk(self.sessions, onerror=scan_error, followlinks=False):
+                for name in files:
+                    p = Path(folder) / name
+                    if not name.endswith((".jsonl", ".jsonl.zst")) or not safe_path(p,self.sessions):
+                        continue
+                    try:
+                        paths.append((p.stat().st_mtime_ns, p))
+                    except OSError:
+                        scan_error(None)
+        meta["candidateFiles"] = len(paths)
+        if paths:
+            meta["latestFileWrite"] = max(t for t, _ in paths) // 1000000
         for _, path in sorted(paths, reverse=True):
             if len(found) >= self.limit:
+                meta["limitReached"] = True
                 break
+            meta["examinedFiles"] += 1
             if self.batch and not any(path.name.endswith("-"+str(sid)+suffix) for sid in experiments
                                       for suffix in (".jsonl", ".jsonl.zst")):
                 continue
@@ -192,27 +223,38 @@ class Catalog:
                     cli, side, name = experiments[sid]
                     matched.add(sid)
                 else:
-                    if self.project and (not cwd or not Path(cwd).is_absolute() or
-                                         not Path(cwd).resolve().is_relative_to(self.project)):
-                        continue
+                    valid_cwd = bool(cwd and Path(cwd).is_absolute())
+                    if not valid_cwd:
+                        meta["unknownCwd"] += 1
+                    if self.project:
+                        if not valid_cwd:
+                            continue
+                        if not Path(cwd).resolve().is_relative_to(self.project):
+                            meta["outsideProject"] += 1
+                            continue
                     cli, side, name = None, None, ""
                 identity = sid or str(path).removesuffix(".zst")
                 if identity in chosen:
+                    meta["duplicateFiles"] += 1
                     continue
                 chosen.add(identity)
                 found.append((path, cli, side, name))
             except (OSError, RuntimeError, ValueError) as e:
+                meta["unreadableFiles"] += 1
                 notices.append(str(e) if isinstance(e,RuntimeError) else "Some logs are temporarily unreadable")
         for sid,(p, side, name) in experiments.items():
             if sid not in matched:
                 found.append((p, None, side, name))
         if self.batch:
             found.sort(key=lambda v:v[-1], reverse=True)
+        meta["selectedSessions"] = len(found)
         return found, list(dict.fromkeys(notices))
 
     def snapshot(self):
         with self.lock:
             selected, notices = self.scan()
+            monitor = dict(self.scan_meta)
+            monitor["loadErrors"] = 0
             allowed, cache, summaries, paths = {}, {}, [], set()
             for path, cli, side, name in selected:
                 try:
@@ -261,14 +303,34 @@ class Catalog:
                         allowed[log.key] = log
                     summaries.append(d)
                 except (OSError, RuntimeError, ValueError, TypeError, AttributeError, RecursionError):
+                    monitor["loadErrors"] += 1
                     notices.append("A log is malformed or being updated; retrying.")
             self.allowed, self.cache = allowed, cache
             self.logs = {p:log for p,log in self.logs.items() if p in paths}
             banner = ("Local replay" if self.demo else "CLI experiment" if self.batch else
                       "Project monitor" if self.project else "All local sessions")
-            version = digest(repr(([(k,v[0]) for k,v in cache.items()],notices,self.message)).encode())
+            monitor.update(loadedSessions=len(summaries),
+                           latestLoadedWrite=max((d["modified"] for d in summaries), default=None))
+            if self.demo:
+                monitor["state"] = "replay"
+            elif self.batch:
+                monitor["state"] = "batch" if summaries else "batch_waiting"
+            elif monitor["directory"] != "available":
+                monitor["state"] = "directory_unavailable"
+            elif summaries:
+                monitor["state"] = "reading_logs"
+            elif any(monitor[k] for k in ("scanErrors", "unreadableFiles", "loadErrors")):
+                monitor["state"] = "read_error"
+            elif not monitor["candidateFiles"]:
+                monitor["state"] = "no_files"
+            elif self.project:
+                monitor["state"] = "no_project_match"
+            else:
+                monitor["state"] = "no_readable_sessions"
+            # A new out-of-scope log can change diagnostics even when the selected sessions do not change.
+            version = digest(repr(([(k,v[0]) for k,v in cache.items()],notices,self.message,monitor)).encode())
             return dict(sessions=summaries, version=version, banner=banner, demo=self.demo,
-                        message=self.message, notices=list(dict.fromkeys(notices)))
+                        message=self.message, notices=list(dict.fromkeys(notices)), monitor=monitor)
 
     def context_page(self, session, turn, request, offset):
         with self.lock:

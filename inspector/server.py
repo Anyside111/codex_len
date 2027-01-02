@@ -30,6 +30,8 @@ def export_demo(catalog, destination):
     encoded = as_json(dict(report=report, entries=entries)).replace("<", "\\u003c")
     page = (WEB/"index.html").read_text()
     page = page.replace('<link rel="stylesheet" href="/ui.css">', '<style>'+(WEB/"ui.css").read_text()+'</style>')
+    page = page.replace('<link rel="stylesheet" href="/explorer.css">', '<style>'+(WEB/"explorer.css").read_text()+'</style>')
+    page = page.replace('<script src="/explorer.js" defer></script>', '<script>'+(WEB/"explorer.js").read_text()+'</script>')
     tag = '<script>const embedded = '+encoded+';\n'+(WEB/"ui.js").read_text()+'</script>'
     destination.write_text(page.replace('<script src="/ui.js" defer></script>',tag),encoding="utf8")
 
@@ -61,9 +63,11 @@ def server(catalog, port=8765):
                 return self.send(403, {})
             u = urlsplit(self.path)
             params = parse_qs(u.query)
-            if u.path in ("/","/ui.css","/ui.js"):
+            if u.path in ("/","/ui.css","/ui.js","/explorer.css","/explorer.js"):
                 file, mime = {"/":("index.html","text/html"),"/ui.js":("ui.js","text/javascript"),
-                              "/ui.css":("ui.css","text/css")}[u.path]
+                              "/ui.css":("ui.css","text/css"),
+                              "/explorer.js":("explorer.js","text/javascript"),
+                              "/explorer.css":("explorer.css","text/css")}[u.path]
                 return self.send(200, (WEB/file).read_bytes(), mime)
             if self.headers.get("X-Codex-Len")!="local":
                 return self.send(403, {})

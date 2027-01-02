@@ -211,6 +211,51 @@ class Files(unittest.TestCase):
     def snapshot(self):
         return self.cat.snapshot()["sessions"][0]
 
+    def test_monitor_status_without_sessions_and_scope_diagnostics(self):
+        empty=self.cat.snapshot()
+        self.assertEqual(empty["monitor"]["state"],"no_files")
+        self.assertEqual(empty["monitor"]["projectPath"],str(self.work))
+        self.assertEqual(empty["monitor"]["candidateFiles"],0)
+        self.assertEqual(empty["monitor"]["loadedSessions"],0)
+        other=self.logs/"outside.jsonl"
+        other.write_bytes(encoded(dict(type="session_meta",payload={"cwd":str(self.home/"other"),"id":"other"})))
+        self.file.write_bytes(encoded(dict(type="session_meta",payload={"id":"unknown"})))
+        no_match=self.cat.snapshot()
+        m=no_match["monitor"]
+        self.assertEqual(m["state"],"no_project_match")
+        self.assertEqual((m["candidateFiles"],m["outsideProject"],m["unknownCwd"]),(2,1,1))
+        self.assertEqual(m["selectedSessions"],0)
+        self.assertIsNotNone(m["latestFileWrite"])
+        self.assertIsNone(m["latestLoadedWrite"])
+        self.assertNotEqual(no_match["version"],empty["version"])
+        self.assertEqual(self.cat.snapshot()["version"],no_match["version"])
+        self.assertNotIn(str(self.home/"other"),json.dumps(m))
+        self.file.write_bytes(encoded(self.meta,evt("user_message",message="hello")))
+        matching=self.cat.snapshot()
+        m=matching["monitor"]
+        self.assertEqual(m["state"],"reading_logs")
+        self.assertEqual((m["selectedSessions"],m["loadedSessions"],m["outsideProject"]),(1,1,1))
+        self.assertEqual(m["latestLoadedWrite"],matching["sessions"][0]["modified"])
+        self.assertEqual(Catalog(self.logs).snapshot()["monitor"]["loadedSessions"],2)
+
+    def test_monitor_missing_directory_and_unreadable_log(self):
+        missing=Catalog(self.home/"missing",self.work).snapshot()["monitor"]
+        self.assertEqual(missing["state"],"directory_unavailable")
+        self.assertEqual(missing["directory"],"missing")
+        self.file.write_bytes(encoded(self.meta))
+        with patch("inspector.store.first_meta",side_effect=RuntimeError("unreadable test log")):
+            m=self.cat.snapshot()["monitor"]
+        self.assertEqual(m["state"],"read_error")
+        self.assertEqual(m["unreadableFiles"],1)
+        self.assertEqual(m["loadedSessions"],0)
+
+    def test_monitor_scope_limit_is_explicit(self):
+        self.file.write_bytes(encoded(self.meta))
+        (self.logs/"second.jsonl").write_bytes(encoded(dict(type="session_meta",payload={"id":"two","cwd":str(self.work)})))
+        m=Catalog(self.logs,self.work,limit=1).snapshot()["monitor"]
+        self.assertTrue(m["limitReached"])
+        self.assertEqual((m["candidateFiles"],m["examinedFiles"],m["loadedSessions"]),(2,1,1))
+
     def test_live_and_partial_utf8(self):
         self.assertFalse(self.cat.snapshot()["sessions"])
         data=encoded(evt("user_message",message="图形"))
@@ -296,17 +341,19 @@ class Files(unittest.TestCase):
             data=r.read()
             c.close()
             return r.status, data
-        for uri in ("/","/ui.css","/ui.js"):
+        for uri in ("/","/ui.css","/ui.js","/explorer.css","/explorer.js"):
             self.assertEqual(req(uri)[0],200)
         self.assertEqual(req("/api/state",{"Host":"bad.example"})[0],403)
         self.assertEqual(req("/api/state",{"Origin":"https://bad.example"})[0],403)
         self.assertEqual(req("/../../etc/passwd")[0],404)
         first=json.loads(req("/api/state")[1])
         self.assertEqual(first["sessions"],[])
+        self.assertEqual(first["monitor"]["state"],"no_files")
         self.file.write_bytes(encoded(self.meta,evt("user_message",message="private sentinel")))
         second=req("/api/state?v="+first["version"])[1]
         self.assertNotIn(b"private sentinel",second)
         obj=json.loads(second)
+        self.assertEqual(obj["monitor"]["state"],"reading_logs")
         self.assertEqual(json.loads(req("/api/state?v="+obj["version"])[1]),{"unchanged":True})
         ref=obj["sessions"][0]["prompts"][0]["ref"]
         url="/api/source?"+urlencode(ref)

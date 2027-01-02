@@ -2,18 +2,89 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Codex Len · Context Inspector</title>
+<title>Codex Len · Run explorer</title>
 <link rel="stylesheet" href="/ui.css">
+<link rel="stylesheet" href="/explorer.css">
 </head>
 <body>
 <header><div class="wrap nav"><div class="brand"><div class="mark" aria-hidden="true"><i></i><i></i><i></i></div>Codex Len</div>
+<nav id="views" aria-label="Dashboard views"><button data-view="run" aria-current="page">Run explorer</button><button data-view="memory">Cache &amp; memory</button><button data-view="context">Usage</button><button data-view="compare">Prompts</button><button data-view="events">Events</button><button data-view="inspect">Request JSON</button></nav>
 <div class="tools"><span class="pill" id="status" role="status">Loading</span><button id="pause" hidden>Pause</button><button id="privacy" hidden>Show original content</button></div></div></header>
 <main class="wrap">
-<div class="toolbar"><div><div class="overline" id="scope">SESSION ANALYSIS</div><h1 id="headline">Prompt Inspector</h1></div>
+<div class="toolbar"><div><div class="overline" id="scope">SESSION ANALYSIS</div><h1 id="headline">Run explorer</h1></div>
 <div class="tools"><button id="follow" hidden>Follow latest</button><select id="sessions" aria-label="Select session"></select></div></div>
+<section class="panel monitor-panel" id="liveMonitor" aria-labelledby="monitorHeading">
+  <div class="row monitor-heading"><div class="tools"><span class="pulse-icon" aria-hidden="true">∿</span><h2 id="monitorHeading">Live Monitor Status</h2><span class="pill" id="monitorConnection" role="status">Connecting</span><span class="pill soft" id="monitorState">Checking</span></div>
+    <button id="monitorToggle" aria-expanded="false" aria-controls="monitorBody">Show details</button></div>
+  <div id="monitorBody" hidden>
+  <p class="minor" id="monitorReason">Connecting to the local log service…</p>
+  <div class="monitor-metrics" id="monitorMetrics" hidden></div>
+  <dl class="monitor-details" id="monitorDetails" hidden></dl>
+  <p class="foot monitor-note" id="monitorNote">This panel checks the local log source independently of the selected session.</p>
+  </div>
+</section>
 <div id="notice" hidden></div>
-<div id="empty" class="panel" hidden><h2>Waiting for local logs</h2><p>Start Codex and send a message within the monitored scope. Only events written to local logs will appear.</p><p>If desktop chat does not write local logs, run <code>bash start.command experiment</code> from this project to capture three CLI runs.</p></div>
+<section class="panel" id="inspectorPage" hidden>
+  <div class="row compare-heading"><div><h2>Inspect a local JSON file</h2><p class="minor">Open a prompt input list, a Responses body or a response.create event. Files stay in this browser tab.</p></div>
+    <div class="tools"><button id="loadExample">Try example</button><button id="clearImport" hidden>Clear</button></div></div>
+  <div class="file-drop" id="fileDrop"><strong>Drop a JSON file here</strong><span class="minor">Up to 8 MiB · No upload or forwarding</span><input type="file" id="importFile" accept=".json,application/json" aria-label="Choose a local JSON file"></div>
+  <p role="status" id="importStatus" class="minor"></p>
+  <div id="importSummary"></div><div id="importList"></div>
+  <details id="cliGuide"><summary>How to export CLI prompt input</summary><p>Run this in a private macOS terminal from your project. It checks your PATH first, then uses the bundled CLI.</p>
+    <pre>(
+  umask 077
+  cli=$(command -v codex || printf '%s' /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex)
+  dir=$(mktemp -d) &amp;&amp; "$cli" debug prompt-input "Read main.py" &gt; "$dir/input.json" &amp;&amp; open -R "$dir/input.json"
+)</pre>
+    <p>Inspect the file locally. The command renders input for a new CLI invocation. It does not retrieve an existing cloud chat or its complete HTTP request. Prompt files may contain private context.</p></details>
+</section>
+<div id="empty" class="panel" hidden><h2>No session available</h2><p>See Live Monitor Status for the reason. Start a local Codex session in the monitored directory to create a matching log.</p><p>Try <code>bash start.command demo --port 8766</code> for an offline example, or open <button id="emptyInspect">Request JSON</button> to inspect a local export.</p></div>
 <div id="dashboard" hidden>
+<section id="runPage" class="page">
+  <div class="run-head"><div class="tools"><select id="runSelect" aria-label="Choose a run"></select><span id="runStatus" class="pill"></span><span id="runMeta"></span></div><div id="runCounts" class="tools"></div></div>
+  <div id="runEmpty" hidden class="panel">Waiting for a recorded prompt or action. Raw log records are available under Events.</div>
+  <div class="theater" id="theater">
+    <div class="stage" id="stage" role="region" aria-label="Run playback" tabindex="0">
+      <div class="stage-top"><div class="tools"><span id="stepKind"></span><span id="stepRequest"></span></div><span id="stepState"></span></div>
+      <div class="stage-content">
+        <div id="stageTitle"><h2 id="stepTitle"></h2><span id="stepDuration"></span></div>
+        <div id="stageNote" hidden></div>
+        <div id="stepContent"></div>
+        <button id="revealStep" hidden>Reveal this step</button>
+      </div>
+      <div class="transport">
+        <div class="seek-wrap"><div id="seekTicks" aria-hidden="true"></div><input id="seek" type="range" min="0" max="1" step="1" value="0" aria-label="Seek to step"></div>
+        <div class="row"><div class="tools"><button id="prevStep" aria-label="Previous step" title="Previous step"></button><button id="playSteps" aria-label="Play steps" title="Play steps"></button><button id="nextStep" aria-label="Next step" title="Next step"></button><span id="position"></span></div>
+        <div class="tools"><button id="restartSteps" title="Restart from the first step" aria-label="Restart from the first step">Replay</button><select id="speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></div></div>
+      </div>
+    </div>
+    <section class="panel chapters"><div class="row"><h2>Run chapters</h2><span id="chapterCount" class="minor"></span></div>
+      <div class="filters" id="filters"><button data-filter="all" aria-pressed="true">All steps</button><button data-filter="tool">Tools</button><button data-filter="issue">Issues</button></div>
+      <div id="chapterList"></div>
+    </section>
+  </div>
+  <section class="panel lower" id="linksPanel"><div class="row"><h2>Step connections</h2><span class="minor" id="timingLabel"></span></div>
+    <div id="links"></div><div id="requestLinks" class="tools"></div><p id="basisNote" class="minor"></p>
+  </section>
+</section>
+<section id="memoryPage" class="page" hidden>
+  <div id="memoryTotals" class="stats"></div>
+  <div class="memory-grid">
+    <section class="panel cache-panel"><div class="row"><h2>Input by request</h2><span id="sampleCount" class="minor"></span></div>
+      <div class="legend"><span>Cached</span><span>Uncached</span><span>Split unknown</span></div>
+      <div id="cachePlot"></div>
+      <p class="foot">Bar length is relative to the largest request. The reuse rate counts tokens, weighted by input size. Missing cache splits are excluded.</p>
+    </section>
+    <section class="panel" id="sampleDetail"></section>
+  </div>
+  <details class="panel lower research-note"><summary>What do these measurements tell me about KV caching?</summary>
+  <p>A model can reuse saved key and value states for a matching prompt prefix. A tool result usually extends the conversation. Editing an early instruction can change the prefix that later requests can reuse.</p>
+  <p>Look for an increase in cached input while total input grows. Compare two exported input lists under Request JSON to locate the first changed item. Item matches do not prove a server cache hit. The reported window measures capacity, while cached input measures reuse.</p>
+  <p>Compaction replaces earlier history with a shorter representation. It can alter reuse. Only an explicit marker counts here. A missing summary may mean the retained state is opaque.</p></details>
+  <section class="panel lower"><div class="row"><h2>History compaction</h2><span class="minor">Adjacent observations</span></div><div id="compactions"></div></section>
+  <section class="panel lower"><h2>Agent behavior</h2><p class="minor">Compare the recorded work with the final answer. Reasoning tokens measure usage, not quality.</p><div id="behavior"></div></section>
+</section>
+<div id="contextPage" class="page" hidden>
 <div class="layout">
 <section class="panel inspector"><div class="row"><h2>Context Inspector</h2><span class="pill soft">Visible text estimate</span></div>
 <div id="total" class="hero"></div><div class="minor">Estimated input composition</div>
@@ -25,22 +96,28 @@
 <section class="panel"><div class="row"><h2 id="usageTitle">Token usage</h2><span class="pill" id="usageSource"></span></div>
 <div id="usage"></div><div id="usageNote" class="foot"></div></section>
 </aside></div>
-<section class="panel lower" id="promptComparison">
+</div>
+<div id="comparePage" class="page" hidden>
+<section class="panel" id="promptComparison">
   <div class="row compare-heading"><div><h2>Prompt Comparison</h2><p class="minor">Original user input vs. Codex-recorded message and input context</p></div><span class="pill soft">Logged evidence</span></div>
   <div id="promptSelectors" class="tools compare-selectors"><label for="promptTurn">Turn</label><select id="promptTurn"></select><label for="promptRequest">Request</label><select id="promptRequest"></select></div>
   <div id="promptMatch" class="row compare-match"></div>
   <div id="promptPair" class="prompt-pair"></div>
+  <section class="assembly"><h3>Prompt assembly</h3><p class="minor" id="assemblyNote"></p><div id="assemblyFlow"></div></section>
   <div id="requestSummary" class="request-summary"></div>
   <div class="row context-title"><div><h3>Logged context before response</h3><p class="minor" id="contextBoundary"></p></div><div class="tools"><button id="contextToggle">Show context records</button><button id="contextJsonToggle">Reveal context JSON</button></div></div>
   <div id="contextRecords" hidden><div class="scroll"><table><thead><tr><th>Context record</th><th>JSON field</th><th>Source</th></tr></thead><tbody id="contextRows"></tbody></table></div><button id="contextMore" hidden>Show more records</button></div>
   <div id="contextJsonBox" hidden><div class="row"><h3>Structured logged evidence</h3><div class="tools"><button id="contextJsonCopy" disabled>Copy JSON page</button><button id="contextJsonPrev" disabled>Previous</button><button id="contextJsonNext" disabled>Next</button></div></div><p class="minor" id="contextJsonStatus" role="status"></p><pre id="contextJson" tabindex="0"></pre></div>
   <p class="foot" id="comparisonLimit">A rollout is not a network capture. These are recorded fields, not the complete outbound model request. Some system instructions, tools, serialization and the active context after compaction may be absent.</p>
 </section>
-<section class="panel lower"><div class="row"><h2>Session comparison</h2><span class="minor" id="compareHint"></span></div>
+</div>
+<div id="eventsPage" class="page" hidden>
+<section class="panel"><div class="row"><h2>Session comparison</h2><span class="minor" id="compareHint"></span></div>
 <div class="scroll"><table><thead><tr><th>Session</th><th>User input ≈</th><th>Visible text ≈</th><th>Input</th><th>Cached</th><th>Output</th><th>Objects</th><th>Status</th></tr></thead><tbody id="comparison"></tbody></table></div></section>
 <section class="panel lower" id="measurePanel"><div class="row"><h2>Usage records</h2><span class="minor">Log order · Select a row to inspect JSON</span></div><div class="scroll"><table><thead><tr><th>Record</th><th>Input</th><th>Cached</th><th>Output</th><th>Reasoning</th><th>Source</th></tr></thead><tbody id="measures"></tbody></table></div></section>
 <section class="panel lower"><div class="row"><h2>Events and sources</h2><input type="search" id="filter" placeholder="Filter events or line numbers" aria-label="Filter events or line numbers"></div>
 <div class="events" id="events"></div></section>
+</div>
 </div>
 <footer id="footer"></footer>
 </main>
@@ -52,5 +129,6 @@
 <div id="fieldBox" hidden><div class="row"><h3>Selected field</h3><button id="copyField">Copy field JSON</button></div><pre id="fieldValue" tabindex="0"></pre></div><h3>Full source object</h3><pre id="raw" tabindex="0"></pre></div>
 <div id="sourcemsg" role="status"></div>
 </dialog>
+<script src="/explorer.js" defer></script>
 <script src="/ui.js" defer></script>
 </body></html>
